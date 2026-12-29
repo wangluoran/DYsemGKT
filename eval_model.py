@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Quick evaluation of a trained DySemKT checkpoint."""
+"""Quick evaluation of a trained RDSGKT checkpoint."""
 import sys, json, time, os, argparse
 sys.path.insert(0, "/root/DYsemGKT/src")
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from dysemkt.dataset import ProcessedData, TemporalHistoryDataset, compute_global_stats, build_history_cache
-from dysemkt.model import DySemKT
+from dysemkt.model import RDSGKT
 from dysemkt.metrics import binary_metrics
 
 parser = argparse.ArgumentParser()
@@ -35,7 +35,7 @@ def make_loader(mask):
                                 allowed_history=train_mask, global_stats=global_stats, history_cache=history_cache)
     return DataLoader(ds, batch_size=min(config.get("batch_size", 256), 4096), shuffle=False)
 
-model = DySemKT(data.question_features, d_model=config.get("d_model", 128),
+model = RDSGKT(data.question_features, d_model=config.get("d_model", 128),
                 max_history=hl, dropout=config.get("dropout", 0.1),
                 feature_mode=config.get("feature_mode", "semantic")).to(device)
 model.load_state_dict(ckpt["model"])

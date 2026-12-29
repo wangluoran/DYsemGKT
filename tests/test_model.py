@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import torch
 
-from dysemkt.model import DySemKT
+from dysemkt.model import RDSGKT
 
 
 def _batch(batch_size=3, history=5):
@@ -32,7 +32,7 @@ def _batch(batch_size=3, history=5):
 def test_all_feature_modes_forward_and_backward():
     features = torch.randn(6, 20)
     for mode in ("semantic", "id", "hybrid"):
-        model = DySemKT(features, d_model=16, max_history=5, feature_mode=mode)
+        model = RDSGKT(features, d_model=16, max_history=5, feature_mode=mode)
         logits = model(_batch())
         assert logits.shape == (3,)
         assert torch.isfinite(logits).all()

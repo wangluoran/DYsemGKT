@@ -88,8 +88,36 @@ class NeighborSampler:
 
         return neighbor_ids, neighbor_edges, neighbor_times
 
+    def precompute_event_edges(self, node_ids, timestamps, num_neighbors):
+        node_ids = np.asarray(node_ids, dtype=np.int64)
+        timestamps = np.asarray(timestamps, dtype=np.float64)
+        total = len(node_ids)
+        result = np.zeros((total, num_neighbors), dtype=np.int32)
+        cols = np.arange(num_neighbors, dtype=np.int64)[None, :]
+        order = np.argsort(node_ids, kind='stable')
+        sorted_nodes = node_ids[order]
+        boundaries = np.flatnonzero(np.diff(sorted_nodes)) + 1
+        starts = np.concatenate(([0], boundaries))
+        ends = np.concatenate((boundaries, [total]))
+        for start, end in zip(starts, ends):
+            node = int(sorted_nodes[start])
+            if node < 0 or node >= len(self.nodes_neighbor_times):
+                continue
+            adj_times = self.nodes_neighbor_times[node]
+            adj_edges = self.nodes_edge_ids[node]
+            if len(adj_times) == 0:
+                continue
+            event_pos = order[start:end]
+            counts = np.searchsorted(adj_times, timestamps[event_pos], side='left')
+            adj_index = counts[:, None] - num_neighbors + cols
+            valid = adj_index >= 0
+            safe = np.where(valid, adj_index, 0)
+            gathered = np.where(valid, adj_edges[safe], 0)
+            result[event_pos] = gathered.astype(np.int32)
+        return result
 
-def build_dygkt_data(data: ProcessedData, split: str = "temporal") -> tuple[np.ndarray, np.ndarray, DyGKTData, DyGKTData, DyGKTData]:
+
+def build_dygkt_data(data: ProcessedData, split: str = "temporal", feature_mode: str = "semantic") -> tuple[np.ndarray, np.ndarray, DyGKTData, DyGKTData, DyGKTData]:
     """Convert ProcessedData into DyGKT's graph format.
 
     Returns:
@@ -122,7 +150,8 @@ def build_dygkt_data(data: ProcessedData, split: str = "temporal") -> tuple[np.n
         node_id = question_start + item_idx
         exercise_id = int(data.item_exercise[item_idx])
         node_raw_features[node_id, 0] = float(max(exercise_id, item_idx))
-        node_raw_features[node_id, 1:] = data.question_features[item_idx]
+        if feature_mode != "id":
+            node_raw_features[node_id, 1:] = data.question_features[item_idx]
 
     # --- edge_raw_features ---
     edge_raw_features = data.label[:, np.newaxis].astype(np.float32)

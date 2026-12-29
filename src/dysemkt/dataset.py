@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .io import read_json
+from .io import read_json, to_seconds
 
 
 def compute_global_stats(data: ProcessedData, train_mask: np.ndarray) -> np.ndarray:
@@ -39,9 +39,90 @@ def compute_global_stats(data: ProcessedData, train_mask: np.ndarray) -> np.ndar
 
     avg_correct = np.divide(correct, counts, where=counts > 0, out=np.full_like(correct, 0.5))
     log_attempts = np.log1p(counts) / 10.0
-    avg_log_time = np.log1p(np.divide(time_sum, counts, where=counts > 0, out=np.zeros_like(time_sum))) / 16.0
+    mean_log_time = np.log1p(np.divide(time_sum, counts, where=counts > 0, out=np.zeros_like(time_sum)))
+    avg_log_time = (mean_log_time - data.log_delta_mean) / data.log_delta_std
 
     return np.stack([avg_correct, log_attempts, avg_log_time], axis=-1).astype(np.float32)
+
+
+
+def compute_item_difficulty(data: ProcessedData, train_mask: np.ndarray, concept_stats: np.ndarray | None = None,
+                            min_count: int = 20, shrink: float = 5.0) -> np.ndarray:
+    """题目难度先验（仅用训练集）：(num_items, 3) = [收缩后的正确率, log1p(作答数)/10, 作答数是否充足]。
+
+    作答数不足 min_count 的题目，正确率退化为概念级均值（concept_stats[:, 0]），否则退化为训练集均值。
+    """
+    num_items = len(data.question_features)
+    tr = np.flatnonzero(train_mask)
+    items = data.item[tr]
+    cnt = np.bincount(items, minlength=num_items).astype(np.float64)
+    cor = np.bincount(items, weights=data.label[tr], minlength=num_items)
+    prior = float(data.label[tr].mean())
+    p_shr = (cor + shrink * prior) / (cnt + shrink)
+    fallback = np.full(num_items, prior)
+    if concept_stats is not None:
+        fallback = np.where(np.isfinite(concept_stats[:, 0]), concept_stats[:, 0], fallback)
+    enough = cnt >= min_count
+    p_final = np.where(enough, p_shr, fallback)
+    return np.stack([p_final, np.log1p(cnt) / 10.0, enough.astype(np.float64)], axis=-1).astype(np.float32)
+
+
+def compute_concept_stats(data: ProcessedData, train_mask: np.ndarray) -> np.ndarray:
+    """按同概念的其他题目聚合训练统计，给冷启动测试题提供非默认难度先验。
+
+    Returns (num_items, 3): [avg_correctness, log(1+attempts), avg_log_time].
+    """
+    num_items = len(data.question_features)
+    correct = np.zeros(num_items, dtype=np.float64)
+    counts = np.zeros(num_items, dtype=np.float64)
+    time_sum = np.zeros(num_items, dtype=np.float64)
+
+    train_idx = np.flatnonzero(train_mask)
+    items = data.item[train_idx]
+    labels = data.label[train_idx]
+    timestamps = data.timestamp[train_idx]
+
+    np.add.at(correct, items, labels.astype(np.float64))
+    np.add.at(counts, items, 1.0)
+
+    for it in range(num_items):
+        item_events = np.flatnonzero((items == it))
+        if len(item_events) > 1:
+            time_sum[it] = float(timestamps[item_events[-1]] - timestamps[item_events[0]])
+
+    concept_items = {}
+    for item, concepts in enumerate(data.item_concepts):
+        for concept in concepts:
+            concept_items.setdefault(concept, []).append(item)
+
+    out_correct = np.full(num_items, 0.5, dtype=np.float64)
+    out_attempts = np.zeros(num_items, dtype=np.float64)
+    out_time = np.zeros(num_items, dtype=np.float64)
+
+    for item in range(num_items):
+        concepts = data.item_concepts[item]
+        if not concepts:
+            continue
+        peers = set()
+        for concept in concepts:
+            for other in concept_items.get(concept, []):
+                if other != item:
+                    peers.add(other)
+        if not peers:
+            continue
+        peer_array = np.asarray(sorted(peers), dtype=np.int64)
+        sum_correct = correct[peer_array].sum()
+        sum_count = counts[peer_array].sum()
+        if sum_count > 0:
+            out_correct[item] = sum_correct / sum_count
+            out_attempts[item] = np.log1p(sum_count) / 10.0
+            sum_time = time_sum[peer_array].sum()
+            if sum_time > 0:
+                mean_log_time = np.log1p(sum_time / sum_count)
+                out_time[item] = (mean_log_time - data.log_delta_mean) / data.log_delta_std
+
+    return np.stack([out_correct, out_attempts, out_time], axis=-1).astype(np.float32)
+
 
 
 class ProcessedData:
@@ -50,6 +131,8 @@ class ProcessedData:
         with np.load(self.directory / "events.npz") as values:
             for name in values.files:
                 setattr(self, name, values[name])
+        # Normalise event timestamps to seconds (handles millisecond datasets).
+        self.timestamp = to_seconds(self.timestamp)
         self.question_features = np.load(self.directory / "question_features.npy").astype(np.float32)
         self.metadata = read_json(self.directory / "metadata.json")
         self.mappings = read_json(self.directory / "mappings.json")
@@ -57,7 +140,8 @@ class ProcessedData:
         size = len(self.user)
         if any(len(getattr(self, name)) != size for name in ("item", "timestamp", "label", "temporal_split", "cold_split")):
             raise ValueError("event arrays have inconsistent lengths")
-        if np.any(np.diff(self.timestamp) < 0):
+        # 考试式合成数据集会保留原始时间戳但重排事件，故允许时间戳非单调。
+        if not self.metadata.get("reordered_events", False) and np.any(np.diff(self.timestamp) < 0):
             raise ValueError("events must be globally chronological")
         if len(self.question_context) != len(self.question_features):
             raise ValueError("question context and feature rows are not aligned")
@@ -73,19 +157,60 @@ class ProcessedData:
             frozenset(str(value) for value in (row.get("concepts") or []) if str(value).strip())
             for row in self.question_context
         ]
+        # Log-time normalisation statistics (training events only, leak-safe).
+        self.log_delta_mean, self.log_delta_std = self._log_delta_stats()
+
+    def _log_delta_stats(self) -> tuple[float, float]:
+        """Mean/std of log1p(inter-event gap) over consecutive training events.
+
+        Inter-event gaps have dataset-specific magnitudes (seconds vs days), so
+        the model standardises log1p(delta) with these per-dataset statistics
+        instead of a hard-coded divisor.
+        """
+        return self.fit_time_statistics(self.cold_split == 0)
+
+    def fit_time_statistics(self, train_mask: np.ndarray) -> tuple[float, float]:
+        """仅用所选训练事件，按学生和时间排序，包含合法零间隔。"""
+        indices = np.flatnonzero(train_mask)
+        indices = indices[np.lexsort((indices, self.user[indices]))]
+        users = self.user[indices]
+        timestamp = self.timestamp[indices].astype(np.float64)
+        gaps = np.diff(timestamp)[users[1:] == users[:-1]]
+        gaps = gaps[gaps >= 0]
+        if gaps.size == 0:
+            return 0.0, 1.0
+        logs = np.log1p(gaps)
+        self.log_delta_mean = float(logs.mean())
+        self.log_delta_std = max(float(logs.std()), 1.0)
+        return self.log_delta_mean, self.log_delta_std
+
+
+def _item_concept_masks(data: ProcessedData) -> list[int]:
+    """把每道题的概念集合编码为整数位图，便于快速计算 Jaccard 重合度。"""
+    index: dict[str, int] = {}
+    masks: list[int] = []
+    for concepts in data.item_concepts:
+        mask = 0
+        for concept in concepts:
+            mask |= 1 << index.setdefault(concept, len(index))
+        masks.append(mask)
+    return masks
 
 
 def build_history_cache(
     data: ProcessedData,
     allowed_mask: np.ndarray,
     history_length: int = 40,
+    semantic_extra: int = 0,
     cache_path: Path | None = None,
     retrieval: str = "hybrid",
 ) -> np.ndarray:
     """Precompute retrieval results for all events.
 
-    retrieval="hybrid": forced recent 16 + structure-scored top 24 (N=40)
+    retrieval="hybrid": forced recent 16 + semantic-similarity top 24 (N=40)
     retrieval="recent": simple last N (pure recency baseline)
+    retrieval="concept": forced recent 16 + concept-overlap/cosine top 24 (N=40)
+    retrieval="semantic": pure BGE-cosine top-N over prior history (no forced recent)
 
     Returns (num_events, history_length) int64 array of event indices, with -1 for padding.
     """
@@ -95,7 +220,8 @@ def build_history_cache(
         user_events.setdefault(int(data.user[event]), []).append(int(event))
 
     n_total = len(data.user)
-    cache = np.full((n_total, history_length), -1, dtype=np.int64)
+    total_len = history_length + (semantic_extra if retrieval == "hybrid" else 0)
+    cache = np.full((n_total, total_len), -1, dtype=np.int64)
 
     if retrieval == "recent":
         # Pure recent-N: just take the last history_length items
@@ -115,9 +241,101 @@ def build_history_cache(
             print(f"  recent cache saved to {cache_path}", flush=True)
         return cache
 
-    n_forced = min(16, history_length)
-    n_scored = history_length - n_forced
-    candidate_pool = 256
+    if retrieval == "concept":
+        # Mixed retrieval: candidate pool = last 256 prior events + concept buckets,
+        # scored by 0.5 * concept Jaccard + 0.5 * cosine. Row length stays at N so
+        # the comparison against hybrid is not confounded by fewer context items.
+        n_forced = min(16, history_length)
+        n_scored = history_length - n_forced
+        candidate_pool = 256
+        per_concept = 40
+        masks = _item_concept_masks(data)
+        total_users = len(user_events)
+        for user_no, (user, values) in enumerate(user_events.items(), 1):
+            concept_events: dict[str, list[int]] = {}
+            for pos, event in enumerate(values):
+                item = int(data.item[event])
+                item_mask = masks[item]
+                recent = values[max(0, pos - n_forced):pos]
+                if pos <= n_forced:
+                    selected = values[max(0, pos - history_length):pos]
+                else:
+                    start = max(0, pos - n_forced - candidate_pool)
+                    pool = values[start:pos - n_forced]
+                    bucket: set[int] = set()
+                    for concept in data.item_concepts[item]:
+                        bucket.update(concept_events.get(concept, ()))
+                    bucket.difference_update(pool)
+                    bucket.difference_update(recent)
+                    bucket = [e for e in bucket if int(data.item[e]) != item]
+                    cand = np.asarray(pool + sorted(bucket), dtype=np.int64)
+                    if cand.size == 0:
+                        selected = recent
+                    else:
+                        cand_items = data.item[cand]
+                        cosine = (
+                            data.question_features[cand_items] @ data.question_features[item]
+                        ).astype(np.float64)
+                        jaccard = np.zeros(len(cand), dtype=np.float64)
+                        for k in range(len(pool), len(cand)):
+                            other = masks[int(cand_items[k])]
+                            jaccard[k] = (other & item_mask).bit_count() / max(
+                                1, (other | item_mask).bit_count()
+                            )
+                        score = 0.5 * jaccard + 0.5 * cosine
+                        score[cand_items == item] = -np.inf
+                        order = np.argsort(-score, kind="stable")[:n_scored]
+                        top = [int(cand[i]) for i in order if np.isfinite(score[i])]
+                        selected = sorted(set(recent + top))
+                if selected:
+                    cache[event, -len(selected):] = selected
+                for concept in data.item_concepts[item]:
+                    bucket_events = concept_events.setdefault(concept, [])
+                    bucket_events.append(event)
+                    if len(bucket_events) > per_concept:
+                        del bucket_events[0]
+            if user_no % 2000 == 0:
+                print(f"  concept cache: {user_no}/{total_users} users processed", flush=True)
+        print(f"  concept cache: {total_users}/{total_users} users done", flush=True)
+        if cache_path is not None:
+            np.save(cache_path, cache)
+            print(f"  concept cache saved to {cache_path}", flush=True)
+        return cache
+
+    if retrieval == "semantic":
+        # Pure semantic: top-N by BGE cosine over the most recent max_candidates prior events.
+        n_scored = history_length
+        max_candidates = 1024
+        for event in range(n_total):
+            user = int(data.user[event])
+            item = int(data.item[event])
+            values = user_events.get(user, [])
+            end = bisect_left(values, event)
+            all_history = values[:end]
+            if not all_history:
+                continue
+            if len(all_history) > max_candidates:
+                cand = np.asarray(all_history[-max_candidates:], dtype=np.int64)
+            else:
+                cand = np.asarray(all_history, dtype=np.int64)
+            cand_items = data.item[cand]
+            score = (data.question_features[cand_items] @ data.question_features[item]).astype(np.float64)
+            score[cand_items == item] = -np.inf
+            order = np.argsort(-score, kind="stable")[:n_scored]
+            top = [int(cand[i]) for i in order if np.isfinite(score[i])]
+            if top:
+                cache[event, -len(top):] = sorted(top)
+            if (event + 1) % 100_000 == 0:
+                print(f"  semantic cache: {event+1}/{n_total} events processed", flush=True)
+        print(f"  semantic cache: {n_total}/{n_total} events done", flush=True)
+        if cache_path is not None:
+            np.save(cache_path, cache)
+            print(f"  semantic cache saved to {cache_path}", flush=True)
+        return cache
+
+    n_recent = history_length
+    n_scored = semantic_extra
+    max_candidates = 1024
 
     for event in range(n_total):
         user = int(data.user[event])
@@ -126,42 +344,24 @@ def build_history_cache(
         end = bisect_left(values, event)
         all_history = values[:end]
 
-        if len(all_history) <= n_forced:
+        if len(all_history) <= n_recent:
             selected = all_history
         else:
-            recent = all_history[-n_forced:]
-            remaining = all_history[:-n_forced]
-            if len(remaining) > candidate_pool:
-                remaining = remaining[-candidate_pool:]
-
-            scores: list[tuple[int, float]] = []
-            current_exercise = int(data.item_exercise[item])
-            current_concepts = data.item_concepts[item]
-
-            for e in remaining:
-                h_item = int(data.item[e])
-                if h_item == item:                     # exclude same question
-                    continue
-
-                se = 0.0
-                if current_exercise >= 0:
-                    h_exercise = int(data.item_exercise[h_item])
-                    if h_exercise >= 0 and h_exercise == current_exercise:
-                        se = 1.0
-
-                co = 0.0
-                h_concepts = data.item_concepts[h_item]
-                union = current_concepts | h_concepts
-                if union:
-                    co = len(current_concepts & h_concepts) / len(union)
-
-                score = 1.5 * 0 + 1.0 * se + 0.8 * co  # I_same_q(=0 excluded)+I_same_ex+concept_overlap
-                if score > 0:
-                    scores.append((e, score))
-
-            scores.sort(key=lambda x: x[1], reverse=True)
-            top_scored = [e for e, _ in scores[:n_scored]]
-            selected = sorted(set(recent + top_scored))
+            recent = all_history[-n_recent:]
+            prior = all_history[:-n_recent]
+            if n_scored > 0 and prior:
+                if len(prior) > max_candidates:
+                    cand = np.asarray(prior[-max_candidates:], dtype=np.int64)
+                else:
+                    cand = np.asarray(prior, dtype=np.int64)
+                cand_items = data.item[cand]
+                score = (data.question_features[cand_items] @ data.question_features[item]).astype(np.float64)
+                score[cand_items == item] = -np.inf  # exclude same question (label leak)
+                order = np.argsort(-score, kind="stable")[:n_scored]
+                top = [int(cand[i]) for i in order if np.isfinite(score[i])]
+                selected = sorted(set(recent + top))
+            else:
+                selected = recent
 
         if selected:
             cache[event, -len(selected):] = selected
@@ -190,6 +390,8 @@ class TemporalHistoryDataset(Dataset):
         global_stats: np.ndarray | None = None,
         history_cache: np.ndarray | None = None,
         retrieval: str = "hybrid",
+        feature_cache: dict | None = None,
+        item_difficulty: np.ndarray | None = None,
     ) -> None:
         self.data = data
         self.indices = np.asarray(indices, dtype=np.int64)
@@ -208,6 +410,13 @@ class TemporalHistoryDataset(Dataset):
 
         # Precomputed history cache: (num_events, history_length), -1 = padding
         self.history_cache = history_cache
+        self.feature_cache = feature_cache
+
+        # 题目难度先验: (num_items, 3) — [正确率, log1p(作答数)/10, 作答数是否充足]
+        if item_difficulty is not None:
+            self.item_difficulty = np.asarray(item_difficulty, dtype=np.float32)
+        else:
+            self.item_difficulty = np.zeros((len(data.question_features), 3), dtype=np.float32)
 
         # Per-question global stats: (num_items, 3) — [avg_correctness, log_attempts, avg_log_time]
         if global_stats is not None:
@@ -226,7 +435,7 @@ class TemporalHistoryDataset(Dataset):
     def _hybrid_retrieval(self, user: int, event: int, current_item: int) -> list[int]:
         """Retrieve history for one event.
 
-        retrieval="hybrid": forced recent 16 + structure-scored top 24 = max 40 items
+        retrieval="hybrid": forced recent 16 + semantic-similarity top 24 = max 40 items
         retrieval="recent": pure last-N (no structure scoring)
         """
         if self.retrieval == "recent":
@@ -234,13 +443,50 @@ class TemporalHistoryDataset(Dataset):
             end = bisect_left(values, event)
             return values[max(0, end - self.history_length):end]
 
-        """Hybrid retrieval: forced recent 16 + structure-scored top 24 = max 40 items.
+        if self.retrieval == "concept":
+            values = self.user_events.get(user, [])
+            end = bisect_left(values, event)
+            all_history = values[:end]
+            n_forced = min(16, self.history_length)
+            n_scored = self.history_length - n_forced
+            if len(all_history) <= n_forced:
+                return all_history
+            recent = all_history[-n_forced:]
+            prior = all_history[:-n_forced]
+            pool = prior[-256:]
+            pool_set = set(pool)
+            target_concepts = self.data.item_concepts[current_item]
+            bucket = {
+                e for e in prior
+                if e not in pool_set
+                and int(self.data.item[e]) != current_item
+                and target_concepts & self.data.item_concepts[int(self.data.item[e])]
+            }
+            remaining = pool + sorted(bucket)
+            if not remaining:
+                return recent
+            masks = _item_concept_masks(self.data)
+            target_mask = masks[current_item]
+            cand = np.asarray(remaining, dtype=np.int64)
+            cand_items = self.data.item[cand]
+            cosine = (
+                self.data.question_features[cand_items] @ self.data.question_features[current_item]
+            ).astype(np.float64)
+            jaccard = np.zeros(len(cand), dtype=np.float64)
+            for k, other_item in enumerate(cand_items):
+                other = masks[int(other_item)]
+                jaccard[k] = (other & target_mask).bit_count() / max(1, (other | target_mask).bit_count())
+            score = 0.5 * jaccard + 0.5 * cosine
+            score[cand_items == current_item] = -np.inf
+            order = np.argsort(-score, kind="stable")[:n_scored]
+            return sorted(set(recent + [int(cand[i]) for i in order if np.isfinite(score[i])]))
 
-        Score = 1.0*same_exercise + 0.8*concept_overlap (same-question excluded from
-        scored pool for label-leak prevention, but allowed in forced-recent window).
+        """Hybrid retrieval: forced recent 16 + semantic-similarity top 24 = max 40 items.
 
-        Candidate pool is capped at 256 for performance; items with score==0 are
-        excluded entirely.
+        Score = cosine(question embedding of current item, question embedding of
+        history item). Same-question excluded from the scored pool for label-leak
+        prevention, but allowed in the forced-recent window. Candidate pool is
+        capped at 256 for performance.
         """
         values = self.user_events.get(user, [])
         end = bisect_left(values, event)
@@ -261,38 +507,14 @@ class TemporalHistoryDataset(Dataset):
         if len(remaining) > candidate_pool:
             remaining = remaining[-candidate_pool:]
 
-        # Score remaining candidates
-        scores: list[tuple[int, float]] = []
-        current_exercise = int(self.data.item_exercise[current_item])
-        current_concepts = self.data.item_concepts[current_item]
-
-        for e in remaining:
-            h_item = int(self.data.item[e])
-            # Exclude same question from scored pool (label-leak prevention)
-            if h_item == current_item:
-                continue
-
-            # same_exercise
-            se = 0.0
-            if current_exercise >= 0:
-                h_exercise = int(self.data.item_exercise[h_item])
-                if h_exercise >= 0 and h_exercise == current_exercise:
-                    se = 1.0
-
-            # concept_overlap
-            co = 0.0
-            h_concepts = self.data.item_concepts[h_item]
-            union = current_concepts | h_concepts
-            if union:
-                co = len(current_concepts & h_concepts) / len(union)
-
-            score = 1.5 * 0 + 1.0 * se + 0.8 * co  # I_same_q(=0 excluded)+I_same_ex+concept_overlap
-            if score > 0:
-                scores.append((e, score))
-
-        # Sort by score descending, take top N
-        scores.sort(key=lambda x: x[1], reverse=True)
-        top_scored = [e for e, _ in scores[:n_scored]]
+        # Pure semantic relevance: cosine of question embeddings
+        qf = self.data.question_features
+        cand = np.asarray(remaining, dtype=np.int64)
+        cand_items = self.data.item[cand]
+        score = (qf[cand_items] @ qf[current_item]).astype(np.float64)
+        score[cand_items == current_item] = -np.inf  # exclude same question (label leak)
+        order = np.argsort(-score)[:n_scored]
+        top_scored = [int(cand[i]) for i in order if np.isfinite(score[i])]
 
         # Merge and sort by event index (chronological order)
         merged = sorted(set(recent + top_scored))
@@ -350,7 +572,7 @@ class TemporalHistoryDataset(Dataset):
             history_position = int(repeated_positions[-1] - (length - len(events)))
             last_event = events[history_position]
             last_correct = float(self.data.label[last_event])
-            last_delta = float(max(0, current_time - int(self.data.timestamp[last_event])))
+            last_delta = float(max(0, current_time - float(self.data.timestamp[last_event])))
         return {
             "same_question": torch.from_numpy(same_question),
             "same_exercise": torch.from_numpy(same_exercise),
@@ -361,11 +583,53 @@ class TemporalHistoryDataset(Dataset):
             "last_same_delta": torch.tensor(last_delta, dtype=torch.float32),
         }
 
+    def _from_feature_cache(self, event: int) -> dict[str, torch.Tensor]:
+        arrays = self.feature_cache["arrays"]
+        scalars = self.feature_cache["scalars"]
+        item = int(self.data.item[event])
+        return {
+            "event": torch.tensor(event),
+            "item": torch.tensor(item),
+            "label": torch.tensor(float(self.data.label[event]), dtype=torch.float32),
+            "student_item": torch.from_numpy(arrays["student_item"][event].astype(np.int64)),
+            "student_response": torch.from_numpy(arrays["student_response"][event].astype(np.int64)),
+            "student_delta": torch.from_numpy(arrays["student_delta"][event]),
+            "student_mask": torch.from_numpy(arrays["student_mask"][event]),
+            "same_question": torch.from_numpy(arrays["same_question"][event]),
+            "same_exercise": torch.from_numpy(arrays["same_exercise"][event]),
+            "concept_overlap": torch.from_numpy(arrays["concept_overlap"][event]),
+            "has_repeat": torch.tensor(float(scalars["has_repeat"][event]), dtype=torch.float32),
+            "repeat_count": torch.tensor(float(scalars["repeat_count"][event]), dtype=torch.float32),
+            "last_same_correct": torch.tensor(float(scalars["last_same_correct"][event]), dtype=torch.float32),
+            "last_same_delta": torch.tensor(float(scalars["last_same_delta"][event]), dtype=torch.float32),
+            "question_response": torch.from_numpy(arrays["question_response"][event].astype(np.int64)),
+            "question_delta": torch.from_numpy(arrays["question_delta"][event]),
+            "question_mask": torch.from_numpy(arrays["question_mask"][event]),
+            "self_response": torch.from_numpy(arrays["self_response"][event].astype(np.int64)),
+            "self_delta": torch.from_numpy(arrays["self_delta"][event]),
+            "self_mask": torch.from_numpy(arrays["self_mask"][event]),
+            "global_stats": torch.from_numpy(self.global_stats[item]),
+            "item_difficulty": torch.from_numpy(self.item_difficulty[item]),
+            "previous_gap": torch.tensor(
+                self._previous_gap(int(self.data.user[event]), event), dtype=torch.float32
+            ),
+        }
+
+    def _previous_gap(self, user: int, event: int) -> float:
+        """该学生紧邻上一条作答与当前事件的间隔（秒），无上一条则为 -1。"""
+        values = self.user_events.get(user, [])
+        end = bisect_left(values, event)
+        if end == 0:
+            return -1.0
+        return float(max(0.0, float(self.data.timestamp[event]) - float(self.data.timestamp[values[end - 1]])))
+
     def __getitem__(self, position: int) -> dict[str, torch.Tensor]:
         event = int(self.indices[position])
+        if self.feature_cache is not None:
+            return self._from_feature_cache(event)
         user = int(self.data.user[event])
         item = int(self.data.item[event])
-        current_time = int(self.data.timestamp[event])
+        current_time = float(self.data.timestamp[event])
         if self.history_cache is not None:
             row = self.history_cache[event]
             student_events = [int(e) for e in row[row >= 0].tolist()]
@@ -401,4 +665,6 @@ class TemporalHistoryDataset(Dataset):
             "self_delta": self_history["delta"],
             "self_mask": self_history["mask"],
             "global_stats": torch.from_numpy(self.global_stats[item]),
+            "item_difficulty": torch.from_numpy(self.item_difficulty[item]),
+            "previous_gap": torch.tensor(self._previous_gap(user, event), dtype=torch.float32),
         }

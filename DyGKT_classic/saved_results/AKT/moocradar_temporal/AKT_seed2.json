@@ -1,0 +1,12 @@
+{
+    "validate metrics": {
+        "average_precision": "0.9477",
+        "roc_auc": "0.6682"
+    },
+    "new node validate metrics": {},
+    "test metrics": {
+        "average_precision": "0.9094",
+        "roc_auc": "0.6960"
+    },
+    "new node test metrics": {}
+}

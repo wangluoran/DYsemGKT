@@ -5,6 +5,21 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
+
+def to_seconds(timestamps) -> np.ndarray:
+    """Normalise epoch timestamps to seconds.
+
+    Some datasets (e.g. XES3G5M) store timestamps in milliseconds, which makes
+    any second-based time encoding meaningless. Values beyond ~1e11 (which
+    corresponds to the year 5138 in seconds) are treated as milliseconds.
+    """
+    values = np.asarray(timestamps)
+    if values.size and float(np.nanmax(values)) > 1e11:
+        return values.astype(np.float64) / 1000.0
+    return values.astype(np.float64)
+
 
 def read_json(path: Path) -> Any:
     with path.open("r", encoding="utf-8") as handle:

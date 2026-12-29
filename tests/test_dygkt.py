@@ -9,7 +9,7 @@ import torch
 from dysemkt.dataset import ProcessedData
 from dysemkt.dygkt_data import DyGKTData, NeighborSampler, build_dygkt_data
 from dysemkt.dygkt_engine import DyGKTTrainConfig, evaluate_dygkt, train_dygkt
-from dysemkt.dygkt_model import DyGKTModel, MergeLayer
+from dysemkt.model import DyGKTModel, MergeLayer
 from dysemkt.preprocess import preprocess_moocradar
 from dysemkt.text import HashTextEncoder
 

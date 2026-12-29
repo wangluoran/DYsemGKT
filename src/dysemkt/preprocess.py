@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import ast
+import csv
+import csv
+import html
+import re
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -220,4 +224,185 @@ def preprocess_moocradar(
         },
     }
     write_json(output_dir / "metadata.json", metadata)
+    return metadata
+
+
+def _clean_dbe_text(value: object) -> str:
+    text = html.unescape(str(value or ""))
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
+
+
+def preprocess_dbe_kt2(raw_dir: Path, output_dir: Path, encoder: TextEncoder,
+                       min_user_interactions: int = 2, train_ratio: float = 0.7,
+                       val_ratio: float = 0.15, seed: int = 42) -> dict:
+    """Convert DBE-KT2 CSV exports to the common processed-data contract."""
+    raw_dir, output_dir = Path(raw_dir), Path(output_dir)
+    data_dir = raw_dir / "2_DBE_KT22_datafiles_100102_csv"
+    paths = {name: data_dir / filename for name, filename in (
+        ("questions", "Questions.csv"), ("choices", "Question_Choices.csv"),
+        ("transactions", "Transaction.csv"))}
+    for path in paths.values():
+        if not path.exists():
+            raise FileNotFoundError(path)
+    questions: dict[str, dict[str, object]] = {}
+    with paths["questions"].open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            qid = str(row.get("id") or "").strip()
+            if qid:
+                parts = [_clean_dbe_text(row.get(key)) for key in
+                         ("question_title", "question_text", "question_rich_text", "hint_text")]
+                questions[qid] = {"text": "\n".join(v for v in parts if v), "concepts": []}
+    with paths["choices"].open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            qid = str(row.get("question_id") or "").strip()
+            choice = _clean_dbe_text(row.get("choice_text"))
+            if qid in questions and choice:
+                questions[qid]["text"] += "\nchoice: " + choice
+    kc_path, names_path = data_dir / "Question_KC_Relationships.csv", data_dir / "KCs.csv"
+    names: dict[str, str] = {}
+    if names_path.exists():
+        with names_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                names[str(row.get("id") or "").strip()] = _clean_dbe_text(row.get("name") or row.get("title"))
+    if kc_path.exists():
+        with kc_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                qid = str(row.get("question_id") or "").strip()
+                kid = str(row.get("kc_id") or row.get("knowledge_component_id") or row.get("knowledgecomponent_id") or "").strip()
+                if qid in questions and kid:
+                    questions[qid]["concepts"].append(names.get(kid, kid))
+    for question in questions.values():
+        question["concepts"] = sorted(set(question["concepts"]))
+        if question["concepts"]:
+            question["text"] += "\nconcepts: " + " ; ".join(question["concepts"])
+    raw_rows: list[tuple[int, int, str, str, int]] = []
+    rejected = 0
+    with paths["transactions"].open("r", encoding="utf-8-sig", newline="") as handle:
+        for order, row in enumerate(csv.DictReader(handle)):
+            qid = str(row.get("question_id") or "").strip()
+            uid = str(row.get("student_id") or "").strip()
+            state = str(row.get("answer_state") or "").strip().lower()
+            if qid not in questions or not uid or state not in {"true", "false", "1", "0"}:
+                rejected += 1
+                continue
+            try:
+                raw_time = str(row.get("start_time") or row.get("end_time") or "").strip()
+                timestamp = int(datetime.strptime(raw_time, "%Y-%m-%d %H:%M:%S.%f %z").timestamp())
+            except (TypeError, ValueError, OverflowError):
+                rejected += 1
+                continue
+            raw_rows.append((timestamp, order, uid, qid, int(state in {"true", "1"})))
+    counts: dict[str, int] = {}
+    for _, _, uid, _, _ in raw_rows:
+        counts[uid] = counts.get(uid, 0) + 1
+    rows = sorted((row for row in raw_rows if counts[row[2]] >= min_user_interactions), key=lambda row: (row[0], row[1]))
+    if len(rows) < 3:
+        raise ValueError("not enough valid DBE-KT2 interactions")
+    users, items = sorted({row[2] for row in rows}), sorted({row[3] for row in rows})
+    user_map, item_map = {v: i for i, v in enumerate(users)}, {v: i for i, v in enumerate(items)}
+    user = np.asarray([user_map[row[2]] for row in rows], dtype=np.int64)
+    item = np.asarray([item_map[row[3]] for row in rows], dtype=np.int64)
+    timestamp = np.asarray([row[0] for row in rows], dtype=np.int64)
+    label = np.asarray([row[4] for row in rows], dtype=np.float32)
+    temporal_split = _temporal_split(len(rows), train_ratio, val_ratio)
+    cold_split = _cold_split(item, len(items), val_ratio, 1 - train_ratio - val_ratio, seed)
+    texts = [str(questions[qid]["text"]) for qid in items]
+    features = np.asarray(encoder.encode(texts), dtype=np.float32)
+    if features.shape != (len(items), encoder.dimension):
+        raise ValueError("text encoder returned an invalid shape")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(output_dir / "events.npz", user=user, item=item, timestamp=timestamp, label=label,
+                        temporal_split=temporal_split, cold_split=cold_split)
+    np.save(output_dir / "question_features.npy", features)
+    with (output_dir / "question_text.jsonl").open("w", encoding="utf-8") as handle:
+        for qid, text_value in zip(items, texts):
+            handle.write(json.dumps({"problem_id": qid, "text": text_value}, ensure_ascii=False) + "\n")
+    write_json(output_dir / "question_context.json", [
+        {"problem_id": qid, "course_id": "DBE-KT2", "exercise_id": "",
+         "concepts": questions[qid]["concepts"], "knowledge_type": None, "cognitive_dimension": None}
+        for qid in items])
+    write_json(output_dir / "mappings.json", {"users": users, "items": items})
+    metadata = {"format_version": 2, "source": "DBE-KT2", "num_events": len(rows),
+        "num_users": len(users), "num_items": len(items), "semantic_dim": int(features.shape[1]),
+        "positive_rate": float(label.mean()), "text_encoder": getattr(encoder, "identifier", type(encoder).__name__),
+        "rejected_interactions": rejected + len(raw_rows) - len(rows), "min_user_interactions": min_user_interactions,
+        "seed": seed, "split_counts": {"temporal": np.bincount(temporal_split, minlength=3).tolist(),
+        "cold": np.bincount(cold_split, minlength=3).tolist()},
+        "source_sha256": {name: sha256_file(path) for name, path in paths.items()}}
+    write_json(output_dir / "metadata.json", metadata)
+    return metadata
+
+
+def preprocess_assist17(raw_dir: Path, output_dir: Path, encoder: TextEncoder,
+                        min_user_interactions: int = 2, train_ratio: float = 0.7,
+                        val_ratio: float = 0.15, seed: int = 42) -> dict:
+    """Convert the anonymized ASSISTments 2017 CSV to the common contract.
+
+    ASSIST17 has no question statements in the released file. Skill labels are
+    therefore used as an explicit metadata-only semantic proxy.
+    """
+    raw_dir, output_dir = Path(raw_dir), Path(output_dir)
+    candidates = list(raw_dir.rglob('anonymized_full_release_competition_dataset.csv'))
+    if not candidates:
+        raise FileNotFoundError('ASSIST17 CSV not found')
+    source = candidates[0]
+    rows, rejected, user_counts = [], 0, {}
+    with source.open('r', encoding='utf-8-sig', newline='') as handle:
+        for order, row in enumerate(csv.DictReader(handle)):
+            uid = str(row.get('studentId') or '').strip()
+            qid = str(row.get('problemId') or '').strip()
+            skill = str(row.get('skill') or '').strip()
+            raw_label = str(row.get('correct') or '').strip().lower()
+            if not uid or not qid or raw_label not in {'0', '1'}:
+                rejected += 1
+                continue
+            try:
+                timestamp = int(float(str(row.get('startTime') or '').strip()))
+            except (TypeError, ValueError):
+                rejected += 1
+                continue
+            rows.append((timestamp, order, uid, qid, int(raw_label), skill))
+            user_counts[uid] = user_counts.get(uid, 0) + 1
+    rows = [row for row in rows if user_counts[row[2]] >= min_user_interactions]
+    rows.sort(key=lambda row: (row[0], row[1]))
+    if len(rows) < 3:
+        raise ValueError('not enough valid ASSIST17 interactions')
+    users = sorted({row[2] for row in rows})
+    items = sorted({row[3] for row in rows})
+    user_map, item_map = {v: i for i, v in enumerate(users)}, {v: i for i, v in enumerate(items)}
+    user = np.asarray([user_map[row[2]] for row in rows], dtype=np.int64)
+    item = np.asarray([item_map[row[3]] for row in rows], dtype=np.int64)
+    timestamp = np.asarray([row[0] for row in rows], dtype=np.int64)
+    label = np.asarray([row[4] for row in rows], dtype=np.float32)
+    item_skill = {}
+    for row in rows:
+        item_skill.setdefault(row[3], set()).update(v.strip() for v in row[5].split(',') if v.strip())
+    contexts = {qid: sorted(values) for qid, values in item_skill.items()}
+    temporal_split = _temporal_split(len(rows), train_ratio, val_ratio)
+    cold_split = _cold_split(item, len(items), val_ratio, 1 - train_ratio - val_ratio, seed)
+    texts = ['skill: ' + '; '.join(contexts.get(qid, [])) for qid in items]
+    features = np.asarray(encoder.encode(texts), dtype=np.float32)
+    if features.shape != (len(items), encoder.dimension):
+        raise ValueError('text encoder returned an invalid shape')
+    output_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(output_dir / 'events.npz', user=user, item=item, timestamp=timestamp,
+                        label=label, temporal_split=temporal_split, cold_split=cold_split)
+    np.save(output_dir / 'question_features.npy', features)
+    with (output_dir / 'question_text.jsonl').open('w', encoding='utf-8') as handle:
+        for qid, text_value in zip(items, texts):
+            handle.write(json.dumps({'problem_id': qid, 'text': text_value}, ensure_ascii=False) + '\n')
+    write_json(output_dir / 'question_context.json', [
+        {'problem_id': qid, 'course_id': 'ASSIST17', 'exercise_id': '',
+         'concepts': contexts.get(qid, []), 'knowledge_type': None, 'cognitive_dimension': None}
+        for qid in items])
+    write_json(output_dir / 'mappings.json', {'users': users, 'items': items})
+    metadata = {'format_version': 2, 'source': 'ASSISTments2017',
+        'source_note': 'No question text released; skill labels used as semantic proxy',
+        'source_sha256': {'interactions': sha256_file(source)}, 'num_events': len(rows),
+        'num_users': len(users), 'num_items': len(items), 'semantic_dim': int(features.shape[1]),
+        'positive_rate': float(label.mean()), 'text_encoder': getattr(encoder, 'identifier', type(encoder).__name__),
+        'rejected_interactions': rejected, 'min_user_interactions': min_user_interactions, 'seed': seed,
+        'split_counts': {'temporal': np.bincount(temporal_split, minlength=3).tolist(),
+                         'cold': np.bincount(cold_split, minlength=3).tolist()}}
+    write_json(output_dir / 'metadata.json', metadata)
     return metadata

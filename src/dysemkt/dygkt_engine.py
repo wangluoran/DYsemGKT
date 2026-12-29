@@ -19,7 +19,7 @@ torch.backends.cuda.enable_math_sdp(True)
 
 from .dataset import ProcessedData
 from .dygkt_data import DyGKTData, NeighborSampler, build_dygkt_data
-from .dygkt_model import DyGKTModel, MergeLayer
+from .model import DyGKTModel, MergeLayer
 from .io import write_json
 from .metrics import binary_metrics
 
@@ -31,6 +31,7 @@ class DyGKTTrainConfig:
     seed: int = 42
     split: str = "cold"
     num_neighbors: int = 50
+    feature_mode: str = "semantic"
     time_dim: int = 16
     node_dim: int = 64
     dropout: float = 0.5
@@ -122,12 +123,41 @@ def train_dygkt(data_dir: Path, output_dir: Path, config: DyGKTTrainConfig) -> d
     # load and convert data
     proc = ProcessedData(data_dir)
     node_raw_features, edge_raw_features, train_data, val_data, test_data = build_dygkt_data(
-        proc, split=config.split,
+        proc, split=config.split, feature_mode=config.feature_mode,
     )
 
     # build neighbor samplers (train-data only for leak safety)
     train_sampler = NeighborSampler(train_data, seed=0)
     eval_sampler = NeighborSampler(train_data, seed=1)
+    cache_dir = Path(output_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    src_cache_path = cache_dir / f"train_src_neighbors_{config.num_neighbors}.npy"
+    dst_cache_path = cache_dir / f"train_dst_neighbors_{config.num_neighbors}.npy"
+    if src_cache_path.exists() and dst_cache_path.exists():
+        src_cache = np.load(src_cache_path, mmap_mode="r")
+        dst_cache = np.load(dst_cache_path, mmap_mode="r")
+        print(f"loaded neighbor cache: {src_cache.shape}", flush=True)
+    else:
+        print("precomputing leak-safe training neighbors...", flush=True)
+        src_local = train_sampler.precompute_event_edges(
+            train_data.src_node_ids, train_data.node_interact_times, config.num_neighbors,
+        )
+        reverse = DyGKTData(
+            train_data.dst_node_ids, train_data.src_node_ids,
+            train_data.node_interact_times, train_data.edge_ids, train_data.labels,
+        )
+        reverse_sampler = NeighborSampler(reverse, seed=0)
+        dst_local = reverse_sampler.precompute_event_edges(
+            reverse.src_node_ids, reverse.node_interact_times, config.num_neighbors,
+        )
+        total_edges = len(proc.user)
+        src_cache = np.full((total_edges, config.num_neighbors), -1, dtype=np.int32)
+        dst_cache = np.full_like(src_cache, -1)
+        src_cache[train_data.edge_ids] = src_local
+        dst_cache[train_data.edge_ids] = dst_local
+        np.save(src_cache_path, src_cache)
+        np.save(dst_cache_path, dst_cache)
+        print(f"saved neighbor cache: {src_cache.shape}", flush=True)
 
     # data loaders
     split_loaders = {
@@ -179,6 +209,12 @@ def train_dygkt(data_dir: Path, output_dir: Path, config: DyGKTTrainConfig) -> d
     ).to(device)
     merge = MergeLayer(config.node_dim, config.node_dim, config.node_dim, output_dim=1).to(device)
     model = nn.Sequential(dygkt, merge)
+    train_mask = (proc.cold_split if config.split == 'cold' else proc.temporal_split) == 0
+    dygkt.set_precomputed_neighbors(
+        src_cache, dst_cache,
+        proc.user, proc.item + int(proc.user.max()) + 1,
+        proc.timestamp, train_mask,
+    )
 
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay,

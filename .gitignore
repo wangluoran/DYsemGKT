@@ -9,3 +9,11 @@ data/raw/
 data/models/
 data/processed/
 outputs/
+
+# Experiment artifacts (not tracked)
+DyGKT_classic/processed_data/
+DyGKT_classic/saved_models/
+DyGKT_classic/logs/
+*.bak
+*.bak[0-9]
+*.bak_*

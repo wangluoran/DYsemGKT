@@ -17,10 +17,10 @@ torch.backends.cuda.enable_flash_sdp(False)
 torch.backends.cuda.enable_mem_efficient_sdp(False)
 torch.backends.cuda.enable_math_sdp(True)
 
-from .dataset import ProcessedData, TemporalHistoryDataset, build_history_cache, compute_global_stats
+from .dataset import ProcessedData, TemporalHistoryDataset, build_history_cache, compute_global_stats, compute_concept_stats, compute_item_difficulty
 from .io import write_json
 from .metrics import binary_metrics
-from .model import DySemKT
+from .model import RDSGKT
 
 
 @dataclass
@@ -31,6 +31,8 @@ class TrainConfig:
     d_model: int = 128
     history_length: int = 40
     retrieval: str = "hybrid"
+    ablation: str = "none"
+    time_encoder: str = "gaptime"
     dropout: float = 0.1
     batch_size: int = 1024
     learning_rate: float = 3e-4
@@ -39,6 +41,11 @@ class TrainConfig:
     patience: int = 5
     device: str = "auto"
     num_workers: int = 0
+    history_scope: str = "train"
+    global_stats_mode: str = "concept"  # item | concept
+    semantic_extra: int = 0  # 语义额外召回条数（hybrid 用，0=等价 recent）
+    question_tower: str = "v1"  # v1=原题目塔(自历史+概念统计)  v2=难度塔(+题级难度先验+语义难度估计, IRT偏置)
+    difficulty_weight: float = 0.2  # v2 的语义难度辅助损失权重
 
 
 def set_seed(seed: int) -> None:
@@ -77,17 +84,31 @@ def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> dict
     return binary_metrics(np.concatenate(labels), np.concatenate(probabilities))
 
 
-def train(data_dir: Path, output_dir: Path, config: TrainConfig) -> dict:
+def train(data_dir: Path, output_dir: Path, config: TrainConfig, model_factory=None) -> dict:
     if config.split not in {"temporal", "cold"}:
         raise ValueError("split must be temporal or cold")
     set_seed(config.seed)
     data = ProcessedData(data_dir)
     split = data.temporal_split if config.split == "temporal" else data.cold_split
     train_mask = split == 0
-    allowed_history = train_mask.copy()
+    data.log_delta_mean, data.log_delta_std = data.fit_time_statistics(train_mask)
+    if config.history_scope not in {"train", "prefix"}:
+        raise ValueError("history_scope must be train or prefix")
+    # Prefix history is restricted to events before the current event by the
+    # cache builder's bisect_left lookup, so future labels are never visible.
+    allowed_history = np.ones(len(data.user), dtype=bool) if config.history_scope == "prefix" else train_mask.copy()
 
     # ── Load or build history cache ──
-    cache_name = "history_cache.npy" if config.retrieval == "hybrid" else "history_cache_recent.npy"
+    cache_prefix = "_prefix" if config.history_scope == "prefix" else ""
+    if config.retrieval == "hybrid":
+        cache_stem = f"history_cache_hybrid_h{config.history_length}_s{config.semantic_extra}"
+    elif config.retrieval == "semantic":
+        cache_stem = f"history_cache_semantic_h{config.history_length}"
+    elif config.retrieval == "recent":
+        cache_stem = f"history_cache_recent_h{config.history_length}"
+    else:
+        cache_stem = f"history_cache_concept_h{config.history_length}"
+    cache_name = cache_stem + cache_prefix + ".npy"
     cache_path = data_dir / cache_name
     if cache_path.exists():
         history_cache = np.load(cache_path)
@@ -97,19 +118,35 @@ def train(data_dir: Path, output_dir: Path, config: TrainConfig) -> dict:
         print(f"history cache not found — building now (retrieval={config.retrieval})...", flush=True)
         history_cache = build_history_cache(
             data, allowed_history, history_length=config.history_length,
-            cache_path=cache_path, retrieval=config.retrieval,
+            semantic_extra=config.semantic_extra, cache_path=cache_path,
+            retrieval=config.retrieval,
         )
         print(f"history cache built and saved: {cache_path}  shape={history_cache.shape}", flush=True)
 
     # ── Compute global question stats from training data ──
-    global_stats = compute_global_stats(data, train_mask)
+    if getattr(config, "global_stats_mode", "concept") == "concept":
+        global_stats = compute_concept_stats(data, train_mask)
+    else:
+        global_stats = compute_global_stats(data, train_mask)
     print(f"global stats computed: {global_stats.shape}", flush=True)
+    print(
+        f"time stats: unit=seconds delta_mean={data.log_delta_mean:.3f} "
+        f"delta_std={data.log_delta_std:.3f}",
+        flush=True,
+    )
 
+    item_difficulty = compute_item_difficulty(data, train_mask, concept_stats=global_stats)
+    print(f"item difficulty prior computed: {item_difficulty.shape}  enough={int(item_difficulty[:, 2].sum())}", flush=True)
+
+    set_seed(config.seed)
+    total_history = config.history_length + (
+        config.semantic_extra if config.retrieval == "hybrid" else 0
+    )
     datasets = {
         name: TemporalHistoryDataset(
-            data, np.flatnonzero(split == code), config.history_length, allowed_history,
+            data, np.flatnonzero(split == code), total_history, allowed_history,
             global_stats=global_stats, history_cache=history_cache,
-            retrieval=config.retrieval,
+            retrieval=config.retrieval, item_difficulty=item_difficulty,
         )
         for name, code in (("train", 0), ("validation", 1), ("test", 2))
     }
@@ -137,11 +174,19 @@ def train(data_dir: Path, output_dir: Path, config: TrainConfig) -> dict:
         f"test={len(datasets['test'])}",
         flush=True,
     )
-    model = DySemKT(
-        torch.from_numpy(data.question_features), d_model=config.d_model,
-        dropout=config.dropout, max_history=config.history_length,
-        feature_mode=config.feature_mode,
-    ).to(device)
+    if model_factory is None:
+        model = RDSGKT(
+            torch.from_numpy(data.question_features), d_model=config.d_model,
+            dropout=config.dropout, max_history=total_history,
+            feature_mode=config.feature_mode,
+            ablation=config.ablation,
+            time_encoder=config.time_encoder,
+            question_tower=getattr(config, "question_tower", "v1"),
+        ).to(device)
+    else:
+        model = model_factory(
+            torch.from_numpy(data.question_features), config
+        ).to(device)
     model.summarize()
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay,
@@ -153,6 +198,17 @@ def train(data_dir: Path, output_dir: Path, config: TrainConfig) -> dict:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     write_json(output_dir / "config.json", asdict(config))
+    # 保存实际运行源码及哈希，使实验结果可追溯。
+    import hashlib
+    import shutil
+    source_dir = output_dir / "source"
+    source_dir.mkdir(exist_ok=True)
+    hashes = {}
+    for name in ("model.py", "dataset.py", "engine.py", "io.py"):
+        source = Path(__file__).parent / name
+        shutil.copy2(source, source_dir / name)
+        hashes[name] = hashlib.sha256(source.read_bytes()).hexdigest()
+    write_json(output_dir / "provenance.json", {"sha256": hashes, "time_version": "event_time", "time_unit": "seconds"})
     best_auc = -float("inf")
     stale = 0
     history = []
@@ -167,7 +223,11 @@ def train(data_dir: Path, output_dir: Path, config: TrainConfig) -> dict:
         for batch_index, batch in enumerate(loaders["train"], start=1):
             batch = _to_device(batch, device)
             optimizer.zero_grad(set_to_none=True)
-            loss = criterion(model(batch), batch["label"])
+            output = model(batch)
+            loss = criterion(output, batch["label"])
+            aux_loss = getattr(model, "aux_loss", None)
+            if aux_loss is not None and torch.is_tensor(aux_loss):
+                loss = loss + getattr(config, "difficulty_weight", 0.2) * aux_loss
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
